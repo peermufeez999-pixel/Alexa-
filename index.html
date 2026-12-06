@@ -1,0 +1,170 @@
+Weekly research report: multi-agent skeleton in plain Python.
+
+Fill in llm() and search() with your provider, then schedule this file
+weekly (cron, GitHub Actions, or a cloud scheduler).
+"""
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from pathlib import Path
+
+STATE = Path("state")          # saved step outputs, so crashed runs resume
+STATE.mkdir(exist_ok=True)
+LESSONS = Path("lessons.md")   # the self-improvement memory
+RUNS = Path("runs.jsonl")      # one scored line per run
+MAX_EDIT_LOOPS = 2
+
+
+# ---------- plug-in points (replace these) ----------
+def llm(system: str, prompt: str) -> str:
+    raise NotImplementedError("call your model here")
+
+
+def search(query: str) -> list[dict]:
+    raise NotImplementedError("return [{'url','date','text'}, ...]")
+
+
+def publish(report: str) -> None:
+    raise NotImplementedError("email, Notion, PDF, etc.")
+
+
+# ---------- helpers ----------
+def retry(fn, tries=3, base=2.0):
+    """Retry with exponential backoff; re-raise after the last try."""
+    for i in range(tries):
+        try:
+            return fn()
+        except Exception:
+            if i == tries - 1:
+                raise
+            time.sleep(base ** i)
+
+
+def checkpointed(name, fn):
+    """Run a step once per day; reuse its saved output if it already ran."""
+    path = STATE / f"{date.today()}-{name}.json"
+    if path.exists():
+        return json.loads(path.read_text())
+    out = retry(fn)
+    path.write_text(json.dumps(out))
+    return out
+
+
+def lessons() -> str:
+    return LESSONS.read_text() if LESSONS.exists() else ""
+
+
+# ---------- agents ----------
+def planner(topic: str, last_report: str) -> list[str]:
+    raw = llm(
+        "You plan research. Return a JSON list of 5-10 questions.",
+        f"Topic: {topic}\nLast report:\n{last_report}\nLessons:\n{lessons()}",
+    )
+    return json.loads(raw)
+
+
+def researcher(question: str) -> dict:
+    results = search(question)
+    if len(results) < 2:                       # thin evidence: widen once
+        results += search(question + " latest")
+    summary = llm(
+        "Summarize findings. Cite each claim with its URL and date.",
+        f"Question: {question}\nSources: {json.dumps(results)}",
+    )
+    return {"question": question, "findings": summary, "sources": results}
+
+
+def fact_checker(findings: list[dict]) -> list[dict]:
+    raw = llm(
+        "Keep only claims backed by 2+ independent, recent sources. "
+        "Return JSON: [{claim, sources}]. Drop the rest.",
+        json.dumps(findings),
+    )
+    return json.loads(raw)
+
+
+def analyst(verified: list[dict], last_report: str) -> str:
+    return llm(
+        "Rank what changed since last week and what matters most.",
+        f"Verified:\n{json.dumps(verified)}\nLast report:\n{last_report}",
+    )
+
+
+def writer(outline: str, feedback: str = "") -> str:
+    return llm(
+        "Write the weekly report. Cite every claim. Follow the style guide.",
+        f"Outline:\n{outline}\nEditor feedback:\n{feedback}\nLessons:\n{lessons()}",
+    )
+
+
+def editor(draft: str, verified: list[dict]) -> dict:
+    raw = llm(
+        "Check every claim traces to a verified source and format is right. "
+        'Return JSON: {"approved": bool, "fixes": "..."}',
+        f"Draft:\n{draft}\nVerified:\n{json.dumps(verified)}",
+    )
+    return json.loads(raw)
+
+
+def learner(metrics: dict) -> None:
+    """Score the run, append to the log, and write new lessons."""
+    with RUNS.open("a") as f:
+        f.write(json.dumps(metrics) + "\n")
+    new = llm(
+        "From this run's metrics, write 1-3 short lessons for the Planner "
+        "and Writer. Be specific. Output bullet points only.",
+        json.dumps(metrics),
+    )
+    with LESSONS.open("a") as f:
+        f.write(f"\n## {date.today()}\n{new}\n")
+
+
+# ---------- orchestrator ----------
+def run(topic: str) -> None:
+    metrics = {"date": str(date.today()), "edit_loops": 0, "status": "ok"}
+    try:
+        archive = Path("last_report.md")
+        last = archive.read_text() if archive.exists() else ""
+
+        questions = checkpointed("plan", lambda: planner(topic, last))
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            findings = checkpointed(
+                "research", lambda: list(pool.map(researcher, questions))
+            )
+
+        verified = checkpointed("verify", lambda: fact_checker(findings))
+        outline = checkpointed("analyze", lambda: analyst(verified, last))
+
+        draft, feedback = "", ""
+        for loop in range(MAX_EDIT_LOOPS + 1):
+            draft = writer(outline, feedback)
+            verdict = editor(draft, verified)
+            metrics["edit_loops"] = loop
+            if verdict["approved"]:
+                break
+            feedback = verdict["fixes"]
+        else:
+            # Never approved: ship only the safe, verified summary.
+            metrics["status"] = "degraded"
+            draft = writer("Short version. Verified claims only:\n"
+                           + json.dumps(verified))
+
+        retry(lambda: publish(draft))
+        archive.write_text(draft)
+        metrics["verified_claims"] = len(verified)
+
+    except Exception as e:
+        metrics["status"] = f"failed: {e}"
+        # Last resort: the one time you hear from it.
+        try:
+            publish(f"Report delayed this week: {e}. Retrying tomorrow.")
+        except Exception:
+            pass
+    finally:
+        learner(metrics)
+
+
+if __name__ == "__main__":
+    run(topic="YOUR TOPIC HERE")
